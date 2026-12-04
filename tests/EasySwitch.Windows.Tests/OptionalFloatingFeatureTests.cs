@@ -55,6 +55,7 @@ public sealed class OptionalFloatingFeatureTests : IDisposable
         var items=menu.Items.OfType<MenuItem>().ToArray();
         Assert.Equal(FloatingBuild,items.Any(item=>item.Name=="FloatingToggle"));
         Assert.Contains(items,item=>item.IsCheckable);
+        Assert.DoesNotContain(items,item=>Equals(item.Header,vm.T("로그인 전 실행 설치·업데이트","Install or update boot service")));
 
         var window=new MainWindow{ShowActivated=false,ShowInTaskbar=false};
         try

@@ -10,7 +10,7 @@ Windows와 macOS 앱을 제공합니다. 아래 사용 안내는 Windows 앱을 
 
 ### 다운로드
 
-- Windows: [단일 실행 파일](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.44/EasySwitch-0.2.44-win-x64.exe) · [비압축 단일 실행 파일](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.44/EasySwitch-0.2.44-uncompressed-win-x64.exe) · [비압축 ZIP](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.44/EasySwitch-0.2.44-uncompressed-win-x64.zip) · [빠른 실행 패키지](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.44/EasySwitch-0.2.44-fast-win-x64.zip)
+- Windows: [단일 실행 파일](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.49/EasySwitch-0.2.49-win-x64.exe) · [비압축 단일 실행 파일](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.49/EasySwitch-0.2.49-uncompressed-win-x64.exe) · [비압축 ZIP](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.49/EasySwitch-0.2.49-uncompressed-win-x64.zip) · [빠른 실행 패키지](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.49/EasySwitch-0.2.49-fast-win-x64.zip)
 - macOS: [앱 패키지](https://github.com/ikjudang/easy-switch-desktop/releases/download/macos-v0.1.10/EasySwitch-0.1.10-macos-arm64.zip) · [macOS 안내](https://github.com/ikjudang/easy-switch-desktop/tree/macos/initial-native-app/src/EasySwitch.macOS)
 - 전체 배포 파일과 업데이트 안내: [GitHub Releases](https://github.com/ikjudang/easy-switch-desktop/releases)
 
@@ -25,7 +25,7 @@ Windows와 macOS 앱을 제공합니다. 아래 사용 안내는 Windows 앱을 
 같은 버전의 서비스 형식을 수동으로 바꾸는 다음 명령은 **앱을 사용하는 본인 Windows 계정이 관리자 계정일 때만** 사용합니다. 다른 관리자 계정의 자격 증명으로 승인해야 한다면 이 수동 명령을 사용하지 말고, 이전 버전에서 앱의 일반 업데이트 절차를 이용합니다. 사용자가 실행 파일 폴더의 PowerShell에서 명령을 실행합니다.
 
 ```powershell
-$installer = Start-Process -FilePath .\EasySwitch-0.2.44-uncompressed-win-x64.exe -ArgumentList '--install-service' -Verb RunAs -Wait -PassThru
+$installer = Start-Process -FilePath .\EasySwitch-0.2.49-uncompressed-win-x64.exe -ArgumentList '--install-service' -Verb RunAs -Wait -PassThru
 $installer.ExitCode
 ```
 
@@ -64,7 +64,7 @@ $installer.ExitCode
 
 창의 닫기·최소화는 앱을 트레이로 보냅니다. 사용자가 트레이 아이콘을 좌클릭하면 앱이 플로팅 버튼을 켜고, 우클릭하면 메뉴를 엽니다. 플로팅 버튼이 이미 켜져 있으면 켜진 상태를 유지합니다. 메뉴의 **EasySwitch 열기**로 메인 창을 열고, 채널을 전환하거나 연결 로그를 확인할 수 있습니다.
 
-첫 실행에서 앱이 Windows 서비스 설치를 요청하면 사용자가 관리자 승인 창에서 설치를 허용합니다. 서비스 설치 후에는 Windows 시작과 로그인에 맞춰 백그라운드 서비스와 트레이 앱이 자동으로 실행됩니다. 설치를 다시 시도하려면 트레이의 **로그인 전 실행 설치·업데이트**를 선택합니다.
+첫 실행에서 앱이 Windows 서비스 설치를 요청하면 사용자가 관리자 승인 창에서 설치를 허용합니다. 서비스 설치 후에는 Windows 시작과 로그인에 맞춰 백그라운드 서비스와 트레이 앱이 자동으로 실행됩니다. 서비스 설치를 다시 시도하려면 관리자 권한으로 실행 파일에 `--install-service` 옵션을 붙여 실행합니다.
 
 설치된 서비스는 로그인 전이나 로그아웃 상태에도 기기 감시를 유지합니다. PC가 절전 중일 때는 전환을 처리하지 않으며, 절전에서 복귀하면 감시를 다시 시작합니다.
 
@@ -78,7 +78,7 @@ $installer.ExitCode
 
 **연결 대기 기기 포함 전환**이 켜져 있으면(기본값), 사용자가 채널을 누를 때 아직 이 PC에 연결 중인 선택 기기가 있는 경우 앱이 잠시 기다렸다가 그 기기도 같은 채널로 전환합니다. 이 설정을 끄면 앱은 연결되지 않은 기기를 기다리지 않고, 키보드를 따라 전환할 때도 아직 준비되지 않은 마우스를 기다리지 않습니다.
 
-토스트는 기기의 연결과 채널 전환 상태를 안내합니다. 이 안내는 앱이 관찰한 처리 상태이며, 다른 기기에서 실제 입력이 작동하는지는 사용자가 확인합니다.
+PC에서 다른 기기로 전환하면 PC에 전환 결과가 표시됩니다. 다른 기기에서 PC로 돌아오면 PC에는 **연결됨**만 표시됩니다. 이 안내는 앱이 관찰한 처리 상태이며, 다른 기기에서 실제 입력이 작동하는지는 사용자가 확인합니다.
 
 사용자가 설정의 **토스트** 행을 누르면 크기와 투명도 설정이 펼쳐집니다. 오른쪽 토글로 토스트를 켜거나 끕니다. 앱은 변경한 값을 바로 반영하고 재실행 후에도 유지합니다. 토스트를 꺼도 기기 전환과 로그 기록은 계속 동작합니다.
 
@@ -120,7 +120,7 @@ Apps are available for Windows and macOS. The guide below is based on the Window
 
 ### Download
 
-- Windows: [Single executable](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.44/EasySwitch-0.2.44-win-x64.exe) · [Uncompressed single executable](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.44/EasySwitch-0.2.44-uncompressed-win-x64.exe) · [Uncompressed ZIP](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.44/EasySwitch-0.2.44-uncompressed-win-x64.zip) · [Fast-start package](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.44/EasySwitch-0.2.44-fast-win-x64.zip)
+- Windows: [Single executable](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.49/EasySwitch-0.2.49-win-x64.exe) · [Uncompressed single executable](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.49/EasySwitch-0.2.49-uncompressed-win-x64.exe) · [Uncompressed ZIP](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.49/EasySwitch-0.2.49-uncompressed-win-x64.zip) · [Fast-start package](https://github.com/ikjudang/easy-switch-desktop/releases/download/v0.2.49/EasySwitch-0.2.49-fast-win-x64.zip)
 - macOS: [App package](https://github.com/ikjudang/easy-switch-desktop/releases/download/macos-v0.1.10/EasySwitch-0.1.10-macos-arm64.zip) · [macOS guide (Korean)](https://github.com/ikjudang/easy-switch-desktop/tree/macos/initial-native-app/src/EasySwitch.macOS)
 - All release files and update notes: [GitHub Releases](https://github.com/ikjudang/easy-switch-desktop/releases)
 
@@ -135,7 +135,7 @@ To change to a different package format of the same version, quit the running ap
 Use the following command, which manually changes the service format for the same version, **only if the Windows account you use the app with is itself an administrator account**. If approval requires the credentials of a different administrator account, do not use this manual command; use the app's normal update procedure from an earlier version instead. Run the command in PowerShell in the folder that contains the executable.
 
 ```powershell
-$installer = Start-Process -FilePath .\EasySwitch-0.2.44-uncompressed-win-x64.exe -ArgumentList '--install-service' -Verb RunAs -Wait -PassThru
+$installer = Start-Process -FilePath .\EasySwitch-0.2.49-uncompressed-win-x64.exe -ArgumentList '--install-service' -Verb RunAs -Wait -PassThru
 $installer.ExitCode
 ```
 
@@ -174,7 +174,7 @@ In Settings, the **Floating button** row expands or collapses its sub-settings. 
 
 Closing or minimizing the window sends the app to the tray. When you left-click the tray icon, the app turns on the floating button; when you right-click it, the app opens the menu. If the floating button is already on, it stays on. From the menu, you can open the main window with **Open EasySwitch**, switch channels, or check the connection log.
 
-When the app asks to install a Windows service on the first run, allow the installation in the administrator approval prompt. Once the service is installed, the background service and the tray app start automatically when Windows starts and when you sign in. To retry the installation, choose **Install or update boot service** from the tray.
+When the app asks to install a Windows service on the first run, allow the installation in the administrator approval prompt. Once the service is installed, the background service and the tray app start automatically when Windows starts and when you sign in. To retry the installation, run the executable as administrator with `--install-service`.
 
 The installed service keeps monitoring your devices before sign-in and while you are signed out. While the PC is asleep, the service does not process switches; it resumes monitoring when the PC wakes from sleep.
 
@@ -188,7 +188,7 @@ In Settings, you can manage the language, the floating button, mouse following, 
 
 When **Wait for connecting devices** is on (the default) and you press a channel while a selected device is still connecting to this PC, the app waits briefly and then switches that device to the same channel as well. When it is off, the app does not wait for devices that are not connected, and it does not wait for a mouse that is not ready when following the keyboard.
 
-Toasts show the connection and channel-switch status of your devices. They report the processing status that the app observed; whether input actually works on the other device is for you to check.
+When you switch from the PC to another device, the PC shows the switch result. When you return to the PC, it shows only **Connected**. They report the processing status that the app observed; whether input actually works on the other device is for you to check.
 
 When you click the **Toast** row in Settings, the size and transparency settings expand. Use the toggle on the right to turn toasts on or off. The app applies your changes immediately and keeps them after a restart. Device switching and logging continue even when toasts are off.
 

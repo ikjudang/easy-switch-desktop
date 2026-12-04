@@ -32,6 +32,8 @@ public sealed record SwitchNotice(string Title,IReadOnlyList<DeviceResult> Devic
         {
             var index=rows.FindIndex(row=>Key(row)==Key(incoming));
             if(index<0)rows.Add(incoming);
+            else if(rows[index].State is DeviceNoticeState.Confirmed or DeviceNoticeState.Departed &&
+                incoming.State != DeviceNoticeState.Confirmed)continue;
             else if(PendingRank(incoming.State)<0 || (PendingRank(rows[index].State)>=0 && PendingRank(incoming.State)>=PendingRank(rows[index].State)))rows[index]=incoming;
         }
         return next with{Devices=rows};

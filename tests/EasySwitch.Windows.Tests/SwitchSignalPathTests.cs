@@ -18,7 +18,7 @@ public sealed partial class SwitchSignalPathTests : IDisposable
     private const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic;
     private readonly string _root = Path.Combine(Path.GetTempPath(), "EasySwitch.Tests", Guid.NewGuid().ToString("N"));
     private string CacheDirectory => Path.Combine(_root, "engine");
-    private readonly long _now = 0; // discovery clock held still; tests force refreshes explicitly
+    private long _now; // synthetic discovery clock
 
     // ---- H1: a channel closing during verification is a local departure, not a failure ----
 
@@ -483,6 +483,97 @@ public sealed partial class SwitchSignalPathTests : IDisposable
         Assert.Single(Lines(log, "[Mouse] 따라 전환 대기: 상태를 한 번 즉시 다시 조회함"));
     });
 
+    [Theory]
+    [InlineData(1, 0, false)] [InlineData(7, 0, false)] [InlineData(0, 0, false)] [InlineData(-1, 0, false)]
+    [InlineData(10, 250, false)] [InlineData(10, 1_500, false)] [InlineData(10, 250, true)]
+    public Task WaitingMouseChecksOncePerSecondUntilFoundExpiredOrCancelled(int foundOn, int replyDelay, bool cancelDuringRead) => Sta(async () =>
+    {
+        using var log = Log();
+        var keyWire = new FakeWire("keyboard", receiver: false);
+        var mouseWire = new FakeWire("mouse", receiver: false) { Name = "Mouse", Kind = 3, CloseOnWrite = true };
+        await using var vm = Model(log, keyWire, mouseWire, out var monitor, out var keyboard, out var mouse);
+        const long start = 16_000;
+        _now = start;
+        await keyboard.RefreshAsync(default);
+        await mouse.RefreshAsync(default);
+        mouseWire.Silent = true;
+        await mouse.RefreshAsync(default, true);
+        Initialized(monitor)[mouseWire.Key] = 1;
+
+        var immediateCheck = Hold();
+        mouse.RefreshCompleted += _ => immediateCheck.TrySetResult();
+        monitor.Process(keyWire, Event(0xFF, 9, 1));
+        await immediateCheck.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(0, mouseWire.Writes);
+        if (foundOn == -1)
+        {
+            vm.FollowEnabled = false;
+            mouseWire.Silent = false;
+            var lookups = mouseWire.Lookups;
+            _now = start + 1_000;
+            monitor.PollDevices();
+            Assert.Equal(lookups, mouseWire.Lookups);
+            _now = start + 3_000;
+            await Until(() => { monitor.PollDevices(); return mouseWire.Lookups > lookups; });
+            Assert.Equal(0, mouseWire.Writes);
+            return;
+        }
+
+        for (var check = 1; check <= 10; check++)
+        {
+            var requests = mouseWire.Requests.Count;
+            _now = start + check * 1_000 - 1;
+            monitor.PollDevices();
+            Assert.Equal(requests, mouseWire.Requests.Count);
+            _now += 16; // a real monitor scan can wake just after its scheduled second
+            mouseWire.Silent = check != foundOn;
+            if (check == 10) mouseWire.BeforeHostReply = () =>
+            {
+                _now += replyDelay;
+                if (cancelDuringRead) vm.FollowEnabled = false;
+            };
+            await Until(() => { monitor.PollDevices(); return mouseWire.Requests.Count > requests; });
+            if (check == foundOn)
+            {
+                if (cancelDuringRead || replyDelay == 1_500) Assert.Equal(0, mouseWire.Writes);
+                else
+                {
+                    Assert.Equal(1, mouseWire.Writes);
+                    Assert.Equal(1, mouseWire.LastWrite![4]);
+                }
+                return;
+            }
+            Assert.Equal(requests + 1, mouseWire.Requests.Count);
+            monitor.PollDevices();
+            Assert.Equal(requests + 1, mouseWire.Requests.Count);
+        }
+        var afterTen = mouseWire.Requests.Count;
+        _now = start + 10_050; // an unsolicited arrival after the negative final check
+        mouseWire.Silent = false;
+        mouse.ReportLocalHost(new HostInfo(3, 0));
+        Assert.Equal(0, mouseWire.Writes);
+        _now = start + 11_000;
+        monitor.PollDevices();
+        Assert.Equal(afterTen, mouseWire.Requests.Count);
+        mouse.MarkOffline();
+        Assert.Equal(0, mouseWire.Writes);
+        Assert.Single(Lines(log, "마우스 준비 대기 10초 만료"));
+    });
+
+    [Fact]
+    public void LateMonitorScanSkipsMissedChecksAndCountsEachMouseIndependently()
+    {
+        var checks = new FollowCheckSchedule(100);
+        Assert.Equal(0, checks.TakeDue("first", 1099));
+        Assert.Equal(1, checks.TakeDue("first", 1100));
+        Assert.Equal(7, checks.TakeDue("first", 7500));
+        Assert.Equal(0, checks.TakeDue("first", 7500));
+        Assert.Equal(7, checks.TakeDue("second", 7500));
+        Assert.Equal(10, checks.TakeDue("first", 10_115));
+        Assert.Equal(0, checks.TakeDue("first", 10_130));
+        Assert.Equal(0, checks.TakeDue("second", 11_100));
+    }
+
     // Log only: a mouse this app sent away that is back on this PC within the follow window is logged with the
     // elapsed time and no verdict. Nothing is written again and a second return, or one after the window, is not logged.
     [Fact]
@@ -606,7 +697,7 @@ public sealed partial class SwitchSignalPathTests : IDisposable
         var keyboardId = new HostDevice(keyWire, 0xFF, log).Id; var mouseId = new HostDevice(mouseWire, 0xFF, log).Id;
         var store = new SettingsStore(Path.Combine(_root, "settings", Guid.NewGuid().ToString("N")));
         store.Save(new() { FollowEnabled = true, LateDeviceSwitchEnabled = late, SelectedDeviceIds = [keyboardId, mouseId], SelectedDeviceNames = [new(keyboardId, keyWire.Name, "키보드"), new(mouseId, mouseWire.Name, "마우스")] });
-        var vm = new MainViewModel(store, log, Dispatcher.CurrentDispatcher);
+        var vm = new MainViewModel(store, log, Dispatcher.CurrentDispatcher) { FollowClock = () => _now };
         monitor = (DeviceMonitor)typeof(MainViewModel).GetField("_monitor", Hidden)!.GetValue(vm)!;
         keyboard = monitor.RegisterDevice(keyWire, 0xFF, () => _now);
         mouse = monitor.RegisterDevice(mouseWire, 0xFF, () => _now);
@@ -644,6 +735,7 @@ public sealed partial class SwitchSignalPathTests : IDisposable
         public int Feature = 9, Kind;
         public int Host { get; init; }
         public bool Silent, LookupError, HostError, CloseOnWrite;
+        public Action? BeforeHostReply;
         public readonly ConcurrentQueue<int> NextFeatures = new();
         public readonly ConcurrentQueue<(int Feature, int Function)> Requests = new();
         public int? NameLookupReply;
@@ -675,7 +767,10 @@ public sealed partial class SwitchSignalPathTests : IDisposable
                 }
             }
             if (request.FunctionId == 0)
+            {
+                BeforeHostReply?.Invoke();
                 return HostError ? [0x10, (byte)request.DeviceIndex, 0xFF, (byte)request.FeatureIndex, (byte)request.FuncSwByte, 0x05, 0x00] : Reply(request, [3, (byte)Host, 0]);
+            }
             if (request.FunctionId is 1 or 2) return Reply(request, [0, 0, 0]); // any other read on the 0x1814 index
             throw new InvalidOperationException("Unexpected fixture query: " + request);
         }

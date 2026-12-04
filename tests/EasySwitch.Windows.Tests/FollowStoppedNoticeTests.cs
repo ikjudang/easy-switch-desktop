@@ -49,7 +49,7 @@ public sealed class FollowStoppedNoticeTests : IDisposable
             Assert.Equal(vm.T("서비스 멈춤 · 따라가기 꺼짐","Service stopped · Follow off"),vm.FollowStatus);
             var hint=vm.FollowStatusHint;
             Assert.NotNull(hint);
-            Assert.True(hint!.Contains("로그인 전 실행 설치·업데이트") || hint.Contains("Install or update boot service"),hint);
+            Assert.Contains("EasySwitch Device Service",hint);
             Assert.False(vm.FollowIndicatorOn);
 
             // Once the app is connected to a running service the notice disappears and the window is told.

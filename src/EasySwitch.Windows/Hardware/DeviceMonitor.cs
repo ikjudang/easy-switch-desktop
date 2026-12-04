@@ -14,6 +14,8 @@ internal sealed class DeviceMonitor : IAsyncDisposable
     internal DeviceMonitor(AppLog log,string? cacheDirectory=null)
     {this.log=log;if(cacheDirectory is not null)_cache=new(cacheDirectory,log);}
     internal DeviceRestoreStatus[] Restorations=>_cache?.Status??[];
+    internal Func<HostDevice,FollowCheckSchedule?>? PendingFollowChecks { private get; init; }
+    internal Action<HostDevice,FollowCheckSchedule>? FinalFollowReady { private get; init; }
     internal void ExpectDevices(IEnumerable<string> ids)
     {
         var expected=ids.ToHashSet(StringComparer.Ordinal);
@@ -26,7 +28,8 @@ internal sealed class DeviceMonitor : IAsyncDisposable
     private readonly ConcurrentDictionary<string, byte> _initialized = new();
     private readonly ConcurrentDictionary<(string Key, int Index), HostDevice> _devices = new();
     private readonly ConcurrentDictionary<string, HidInterface> _descriptions = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<(string, int), EarlySignalGate<byte[]>> _early = new();
+    private readonly record struct ReceivedEvent(byte[] Bytes, long At);
+    private readonly ConcurrentDictionary<(string, int), EarlySignalGate<ReceivedEvent>> _early = new();
     private readonly ConcurrentDictionary<(string, int), byte> _earlyAnnounced = new();
     private readonly ConcurrentDictionary<(string, int), int> _earlyOverflow = new();
     private readonly ConcurrentDictionary<string, byte> _shortReportAnnounced = new();
@@ -43,6 +46,7 @@ internal sealed class DeviceMonitor : IAsyncDisposable
     public event Action? Changed;
     public event Action<HostDevice, int>? HostChanged;
     public event Action<HostDevice>? Arrived;
+    internal event Action<HostDevice>? SwitchEvidence;
     public event Action<HostDevice>? PairingInvalidated;
     public IReadOnlyList<DeviceInfo> Snapshot() => _devices.Values.Select(d => d.Info).Where(d => d.HostCount > 0).OrderBy(d => d.Name).ToArray();
     public HostDevice? Find(string? id) => id is null ? null : _devices.Values.FirstOrDefault(d => d.Id == id);
@@ -101,10 +105,7 @@ internal sealed class DeviceMonitor : IAsyncDisposable
                     if(Volatile.Read(ref _suspended)!=0){await _wake.WaitAsync(250,_stop.Token).ConfigureAwait(false);continue;}
                     await ScanAsync().ConfigureAwait(false);
                     var force=Interlocked.Exchange(ref _refreshRequested,0)==1;
-                    foreach (var device in _devices.Values.Where(d => d.TransportAvailable && !d.SwitchGraceActive && _initialized.ContainsKey(d.ConnectionKey)))
-                    {
-                        Track(device.RefreshAsync(_stop.Token,force));
-                    }
+                    PollDevices(force);
                 }
                 catch (OperationCanceledException) when (_stop.IsCancellationRequested) { throw; }
                 catch (Exception error)
@@ -115,6 +116,14 @@ internal sealed class DeviceMonitor : IAsyncDisposable
             }
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+    }
+
+    internal void PollDevices(bool force = false)
+    {
+        foreach (var device in _devices.Values.Where(d => d.TransportAvailable && !d.SwitchGraceActive && _initialized.ContainsKey(d.ConnectionKey)))
+        {
+            Track(device.RefreshAsync(_stop.Token, force, PendingFollowChecks?.Invoke(device), FinalFollowReady));
+        }
     }
 
     private async Task ResetConnectionsAsync()
@@ -212,7 +221,8 @@ internal sealed class DeviceMonitor : IAsyncDisposable
         var device=route is null?provisional:new HostDevice(connection,index,log,previous?.Info,tickCount,route);
         device.ExpectRestore(Volatile.Read(ref _expected).Contains(device.Id));
         device.Changed+=OnDeviceChanged;
-        device.RefreshCompleted+=device=>OnDeviceState(device,true);
+        device.SwitchEvidence+=OnSwitchEvidence;
+        device.RefreshCompleted+=device=>{OnDeviceState(device,true);OnSwitchEvidence(device);};
         device.FeatureReady+=ReplayEarlyEvents;
         device.LinkArrived+=arrived=>{if(IsCurrent(arrived))Arrived?.Invoke(arrived);};
         device.PairingInvalidated+=invalidated=>
@@ -225,6 +235,7 @@ internal sealed class DeviceMonitor : IAsyncDisposable
         return device;
     }
     private bool IsCurrent(HostDevice device)=>_devices.TryGetValue((device.ConnectionKey,device.Index),out var current) && ReferenceEquals(device,current);
+    private void OnSwitchEvidence(HostDevice device) { if (IsCurrent(device)) SwitchEvidence?.Invoke(device); }
 
     private async Task InitializeConnectionAsync(HidConnection connection)
     {
@@ -245,7 +256,8 @@ internal sealed class DeviceMonitor : IAsyncDisposable
             SettleParked(_devices.TryGetValue(key, out var owner) && owner.UsesTransport(connection) ? owner : null, queue, connection.Name, "HID 통로가 닫힘", overflow);
         }
         _shortReportAnnounced.TryRemove(connection.Key, out _);
-        foreach (var device in _devices.Values.Where(device=>device.UsesTransport(connection))) device.MarkLinkClosed();
+        foreach (var device in _devices.Values.Where(device=>device.UsesTransport(connection)))
+            device.MarkLinkClosed(observedDeparture: !connection.IsReceiver && !connection.RecoveryRequired);
     }
 
     /// <summary>
@@ -256,10 +268,11 @@ internal sealed class DeviceMonitor : IAsyncDisposable
     /// route-cached 0x1814 index and handed to the normal follow path, which still checks that this is
     /// the selected keyboard. Every frame that is not used is logged with the reason.
     /// </summary>
-    private void SettleParked(HostDevice? device, EarlySignalGate<byte[]> queue, string label, string ending, int overflow)
+    private void SettleParked(HostDevice? device, EarlySignalGate<ReceivedEvent> queue, string label, string ending, int overflow)
     {
         string? reason = null;
         int? target = null;
+        long receivedAt = 0;
         var index = 0;
         if (device is null) reason = "등록 기기 경로가 없음";
         else if (!device.DepartureEventsReady) reason = "캐시 복원 기기의 신원 확인 전";
@@ -267,16 +280,26 @@ internal sealed class DeviceMonitor : IAsyncDisposable
         else
         {
             var held = queue.Open(device.ConnectionGeneration);
-            foreach (var raw in held.Frames)
-                if (HidppFrameParser.Parse(raw) is { } frame && ChangeHostFeature.ParseHostChangeEvent(frame, index) is { } decoded) target = decoded;
+            foreach (var report in held.Frames)
+                if (HidppFrameParser.Parse(report.Bytes) is { } frame && ChangeHostFeature.ParseHostChangeEvent(frame, index) is { } decoded)
+                {
+                    target = decoded;
+                    receivedAt = report.At;
+                }
             if (target is null) reason = held.Frames.Count == 0 ? $"보관 5초 경과 또는 이전 연결의 신호 {held.Discarded}개" : "보관한 프레임에 0x1814 전환 신호가 없음";
-            else if (target == device.CurrentHost) { reason = $"마지막 신호가 현재 채널 {target + 1}의 도착 알림"; target = null; }
+            else if (target == device.CurrentHost)
+            {
+                device.NoteArrivalSignal(receivedAt);
+                reason = $"마지막 신호가 현재 채널 {target + 1}의 도착 알림";
+                target = null;
+            }
         }
         if (target is { } channel)
         {
-            device!.NoteDepartureSignal();
+            device!.NoteDepartureSignal(channel, receivedAt);
             HostChanged?.Invoke(device, channel);
             device.MarkOffline();
+            OnSwitchEvidence(device);
             log.Write($"[{device.Name}] 보관한 전환 신호를 출발로 처리함: {ending} 직전에 받은 신호, 채널 {channel + 1}, 0x1814 위치 0x{index:X2}{(device.Info.FeatureIndex == 0 ? "(통신 정보 캐시의 위치)" : "")}. 따라 전환 여부는 기존 판단을 따름");
             return;
         }
@@ -368,17 +391,18 @@ internal sealed class DeviceMonitor : IAsyncDisposable
             return;
         }
         if (!_devices.TryGetValue((connection.Key, (int)raw[1]), out var device)) return;
+        var report = new ReceivedEvent(raw, System.Diagnostics.Stopwatch.GetTimestamp());
         if (!device.DepartureEventsReady || device.Info.FeatureIndex == 0 || device.CurrentHost is null)
         {
             var key=(connection.Key,(int)raw[1]);
             var queue = _early.GetOrAdd(key, _ => new());
             if (_earlyAnnounced.TryAdd(key, 0))
                 log.Write($"[{device.Name}] {(!device.DepartureEventsReady?"기기 복원 검증":"feature 조회")} 중 초기 이벤트 보관 시작");
-            if (queue.Hold(raw, device.ConnectionGeneration) && _earlyOverflow.AddOrUpdate(key,1,(_,count)=>count+1)==1)
+            if (queue.Hold(report, device.ConnectionGeneration) && _earlyOverflow.AddOrUpdate(key,1,(_,count)=>count+1)==1)
                 log.Write($"[{device.Name}] 초기 이벤트 보관 한도로 가장 오래된 프레임을 폐기함. 추가 폐기 수는 보관 종료 시 기록함");
             return;
         }
-        DecodeEvent(device, raw);
+        DecodeEvent(device, report);
     }
 
     private void ReplayEarlyEvents(HostDevice device)
@@ -397,8 +421,9 @@ internal sealed class DeviceMonitor : IAsyncDisposable
         }
     }
 
-    private void DecodeEvent(HostDevice device, byte[] raw)
+    private void DecodeEvent(HostDevice device, ReceivedEvent report)
     {
+        var raw = report.Bytes;
         if (HidppFrameParser.Parse(raw) is not { } frame)
         {
             log.Write($"[{device.Name}] 기기 이벤트 폐기: HID++ 프레임 형식 오류");
@@ -420,13 +445,15 @@ internal sealed class DeviceMonitor : IAsyncDisposable
         }
         if (target == device.CurrentHost)
         {
+            device.NoteArrivalSignal(report.At);
             log.Write($"[{device.Name}] 도착 채널 {target + 1} 알림: 출발로 처리하지 않음");
             return;
         }
-        device.NoteDepartureSignal();
+        device.NoteDepartureSignal(target, report.At);
         log.Write($"[{device.Name}] 전환 신호: 채널 {target + 1}, params[0]=0x{raw[4]:X2}");
         HostChanged?.Invoke(device, target);
         device.MarkOffline();
+        OnSwitchEvidence(device);
     }
 
     public async ValueTask DisposeAsync()

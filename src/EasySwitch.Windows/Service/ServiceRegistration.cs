@@ -93,7 +93,7 @@ internal static class ServiceRegistration
             // ERROR_CANCELLED: the user declined the approval prompt. Do not ask again on every start of this version.
             try{using var options=Registry.CurrentUser.CreateSubKey(@"Software\EasySwitch");options.SetValue(BootServicePolicy.DeclinedVersionValue,AppVersion.Label);}
             catch(Exception failure)when(failure is IOException or UnauthorizedAccessException or System.Security.SecurityException){log.Write("관리자 승인 취소 기록 실패: "+failure.Message);}
-            log.Write($"로그인 전 실행 서비스 설치 미완료: 사용자가 관리자 승인을 취소함. {AppVersion.Label}에서는 자동으로 다시 묻지 않고 트레이의 '로그인 전 실행 설치·업데이트'로 다시 요청할 수 있음");
+            log.Write($"로그인 전 실행 서비스 설치 미완료: 사용자가 관리자 승인을 취소함. {AppVersion.Label}에서는 자동으로 다시 묻지 않음");
             // Just declined: if the registered service is not running, nothing follows the keyboard; the screen says so.
             FollowStoppedAfterDecline=QueryState() is {Registered:true} state && state.Status!=ServiceControllerStatus.Running;
         }

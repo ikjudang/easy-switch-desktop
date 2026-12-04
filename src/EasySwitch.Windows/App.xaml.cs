@@ -287,7 +287,8 @@ public partial class App : Application
                 return;
             }
             if (args.Button != Forms.MouseButtons.Right) return;
-            Dispatcher.Invoke(OpenTrayMenu);
+            // Finish the notification-area mouse-up before the WPF menu takes mouse capture.
+            Dispatcher.BeginInvoke(OpenTrayMenu);
         };
     }
     // Left-click turns on the floating button. A build without it opens the main window instead.
@@ -361,15 +362,9 @@ public partial class App : Application
     }
     private void OpenTrayMenu()
     {
-        if (_viewModel is null) return;
+        if (_exiting || _viewModel is null) return;
         var menu=BuildTrayMenu(_viewModel,ShowMainWindow,RequestExit);
-        if(_window is not null)
-        {
-            SetForegroundWindow(new WindowInteropHelper(_window).Handle);
-            menu.PlacementTarget=_window;
-        }
-        // A click elsewhere dismisses the menu only while its own window is in the foreground.
-        // The usual tray state has no main window, so bring the menu's window forward itself.
+        // The tray popup takes focus directly. Activating the main window first can dismiss it.
         menu.Opened+=(_,_)=>{if(PresentationSource.FromVisual(menu) is HwndSource source)SetForegroundWindow(source.Handle);};
         menu.IsOpen=true;
     }
@@ -401,7 +396,6 @@ public partial class App : Application
         follow.Click += (_, _) => viewModel.FollowEnabled = follow.IsChecked;
         menu.Items.Add(follow);
         Add(viewModel.T("연결 로그","Connection log"), () => { viewModel.NavigateCommand.Execute("연결 로그"); show(); });
-        Add(viewModel.T("로그인 전 실행 설치·업데이트","Install or update boot service"),async()=>{try{await viewModel.InstallBootServiceAsync();}catch(Exception error){viewModel.ReportNoticeError(error);}});
         menu.Items.Add(new Separator());
         Add(viewModel.T("EasySwitch 종료","Quit EasySwitch"), exit);
         menu.Closed += (_, _) => menu.Items.Clear();

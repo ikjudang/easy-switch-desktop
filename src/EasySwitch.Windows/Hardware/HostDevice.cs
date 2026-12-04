@@ -19,6 +19,8 @@ internal sealed class HostDevice : IHostDevice
     private readonly SemaphoreSlim _refreshGate = new(1);
     private readonly Func<long> _now;
     private readonly DiscoveryPollSchedule _poll;
+    private FollowCheckSchedule? _finalFollowCheck;
+    internal bool IsFinishingFollow(FollowCheckSchedule checks) => ReferenceEquals(Volatile.Read(ref _finalFollowCheck), checks);
     private DeviceRoute? _restoredRoute;
     private int _restorePending,_expected;
     private int _refreshRequested;
@@ -30,7 +32,36 @@ internal sealed class HostDevice : IHostDevice
     private long _onlineLinkRevision = -1;
     private readonly object _linkGate = new();
     private long _lastSwitchAt;
+    private sealed record HostReport(int Channel, long Revision, long At);
+    private HostReport? _lastHostReport;
+    private long _observedDepartureAt;
+    internal event Action<HostDevice>? SwitchEvidence;
+
+    internal int? ObservedChannelSince(long since)
+    {
+        var report = Volatile.Read(ref _lastHostReport);
+        return report is not null && report.At >= since && report.At >= Interlocked.Read(ref _lastSwitchAt) &&
+            Info is { Online: true } info && info.CurrentHost == report.Channel && LocalReplyIsCurrent(report.Revision) ? report.Channel : null;
+    }
+
+    internal bool ObservedDepartureSince(long since, long generation, int target)
+    {
+        lock (_linkGate)
+            return _observedDepartureAt >= since && ConnectionGeneration == generation &&
+                LocalLinkConnected == false && !TransportRecoveryRequired &&
+                (_departureAnnouncedAt < since || _announcedTarget == target);
+    }
+    internal bool ObservedAnnouncedDepartureSince(long since, int target)
+    {
+        lock (_linkGate)
+            return _announcedTarget == target && _departureAnnouncedAt >= since &&
+                _departureAnnouncedAt > _lastArrivalSignalAt && _departureAnnouncedAt > (_lastHostReport?.At ?? 0) &&
+                _observedDepartureAt >= _departureAnnouncedAt && LocalLinkConnected == false && !TransportRecoveryRequired;
+    }
     private int _departureSignal;
+    private long _lastArrivalSignalAt;
+    private long _departureAnnouncedAt;
+    private int? _announcedTarget;
     private int? _wirelessProductId;
     private int _restoredIdentityConfirmed;
     private int _featureCandidate;
@@ -121,33 +152,49 @@ internal sealed class HostDevice : IHostDevice
     }
 
     public void NoteSwitchStarted() => Interlocked.Exchange(ref _lastSwitchAt, System.Diagnostics.Stopwatch.GetTimestamp());
-    public void NoteDepartureSignal()
+    internal void NoteArrivalSignal(long receivedAt)
+    {
+        lock (_linkGate) _lastArrivalSignalAt = Math.Max(_lastArrivalSignalAt, receivedAt);
+    }
+
+    public void NoteDepartureSignal(int? target = null, long? receivedAt = null)
     {
         lock(_linkGate)
         {
             Interlocked.Increment(ref _linkRevision);
             NoteSwitchStarted();
+            var at = receivedAt ?? Interlocked.Read(ref _lastSwitchAt);
+            if (at >= _departureAnnouncedAt)
+            {
+                _departureAnnouncedAt = at;
+                _announcedTarget = target;
+            }
             Interlocked.Exchange(ref _departureSignal, 1);
         }
     }
 
-    public void MarkLinkClosed()
+    public void MarkLinkClosed(bool observedDeparture = false)
     {
         lock(_linkGate)
         {
             Interlocked.Increment(ref _linkRevision);
-            Interlocked.Exchange(ref _localLink, 0);
+            var previous = Interlocked.Exchange(ref _localLink, 0);
+            // A repeated offline notice does not establish another physical departure.
+            if (!observedDeparture || previous != 0)
+                Interlocked.Exchange(ref _observedDepartureAt, observedDeparture ? System.Diagnostics.Stopwatch.GetTimestamp() : 0);
         }
         MarkOffline();
+        if (observedDeparture) SwitchEvidence?.Invoke(this);
     }
 
     public void ApplyConnectionNotice(DeviceConnectionNotice notice)
     {
         if (notice.DeviceIndex != Index) return;
-        if (_wirelessProductId is { } previous && previous != notice.WirelessProductId) InvalidatePairing();
+        var changedPairing = _wirelessProductId is { } previous && previous != notice.WirelessProductId;
+        if (changedPairing) InvalidatePairing();
         _wirelessProductId = notice.WirelessProductId;
         if (notice.LinkEstablishedAssumed) ConfirmLink(null,out _);
-        else MarkLinkClosed();
+        else MarkLinkClosed(observedDeparture: !changedPairing);
         // The measured Bolt/Unifying notices carry the paired device's wireless product ID (bytes 5..6).
         if (_restoredRoute?.WirelessProductId is { } cached && cached == notice.WirelessProductId)
             ConfirmRestoredIdentity($"수신기 연결 알림의 무선 제품 ID 0x{cached:X4}가 캐시와 같음");
@@ -182,6 +229,9 @@ internal sealed class HostDevice : IHostDevice
             if (previous == 1) return HostQueryRevision;
             revision=Interlocked.Increment(ref _linkRevision);
             if (previous == 0) Interlocked.Increment(ref _generation);
+            _announcedTarget = null;
+            _departureAnnouncedAt = 0;
+            Interlocked.Exchange(ref _observedDepartureAt, 0);
             Interlocked.Exchange(ref _lastSwitchAt, 0);
             Interlocked.Exchange(ref _departureSignal, 0);
         }
@@ -205,7 +255,8 @@ internal sealed class HostDevice : IHostDevice
         if (previous != info || forceChanged) Changed?.Invoke(this);
     }
 
-    public async Task RefreshAsync(CancellationToken cancel,bool force=false)
+    public async Task RefreshAsync(CancellationToken cancel, bool force=false, FollowCheckSchedule? followChecks=null,
+        Action<HostDevice,FollowCheckSchedule>? finalFollowReady=null)
     {
         if(force)Interlocked.Exchange(ref _refreshRequested,1);
         if (!await _refreshGate.WaitAsync(0, cancel).ConfigureAwait(false)) return;
@@ -214,13 +265,31 @@ internal sealed class HostDevice : IHostDevice
             do
             {
                 var requested=Interlocked.Exchange(ref _refreshRequested,0)==1;
-                if(!requested && !_poll.IsDue(_now()))break;
+                if (!requested)
+                {
+                    var now = _now();
+                    if (followChecks is null)
+                    {
+                        if (!_poll.IsDue(now)) break;
+                    }
+                    else
+                    {
+                        var check = followChecks.TakeDue(Id, now);
+                        if (check == 0) break;
+                        if (check == FollowPreparation.MaxChecks) Volatile.Write(ref _finalFollowCheck, followChecks);
+                    }
+                }
                 var result=await RefreshCoreAsync(cancel).ConfigureAwait(false);
+                if (_finalFollowCheck is { } final)
+                {
+                    if (result == DiscoveryResult.Ready) finalFollowReady?.Invoke(this, final);
+                    Volatile.Write(ref _finalFollowCheck, null);
+                }
                 _poll.Complete(_now(),result,Volatile.Read(ref _expected)!=0);
                 RefreshCompleted?.Invoke(this);
             }while(Volatile.Read(ref _refreshRequested)!=0 && !cancel.IsCancellationRequested && _connection.IsOpen);
         }
-        finally { _refreshGate.Release(); }
+        finally { Volatile.Write(ref _finalFollowCheck, null); _refreshGate.Release(); }
     }
 
     private async Task<DiscoveryResult> RefreshCoreAsync(CancellationToken cancel)
@@ -298,6 +367,7 @@ internal sealed class HostDevice : IHostDevice
     {
         if (Info.FeatureIndex == 0) return null;
         var revision=HostQueryRevision;
+        var requestedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         var reply = await RequestAsync(ChangeHostFeature.BuildGetHostInfo(Info.FeatureIndex, Index, _connection.SoftwareId), cancel).ConfigureAwait(false);
         if (reply is null)
         {
@@ -305,18 +375,24 @@ internal sealed class HostDevice : IHostDevice
             return null;
         }
         var host = ChangeHostFeature.ParseGetHostInfo(reply);
-        return ReportLocalHost(host,revision) ? host : null;
+        return ReportLocalHost(host,revision,requestedAt) ? host : null;
     }
 
     internal long HostQueryRevision=>Interlocked.Read(ref _linkRevision);
     private bool LocalReplyIsCurrent(long revision)=>TransportAvailable && LocalLinkConnected==true && revision==HostQueryRevision && !DepartureSignalActive;
 
-    internal bool ReportLocalHost(HostInfo host,long? queryRevision=null)
+    internal bool ReportLocalHost(HostInfo host,long? queryRevision=null,long? requestedAt=null)
     {
+        var reportAt = requestedAt ?? System.Diagnostics.Stopwatch.GetTimestamp();
         // A fresh successful query is evidence of a local link even if the initial 0x41
         // notice said offline. An older reply must never override a later link/departure notice.
         var expected=queryRevision??HostQueryRevision;
-        if (!TransportAvailable || (queryRevision is null && LocalLinkConnected==false) || expected!=HostQueryRevision || DepartureSignalActive)
+        // A receiver can miss its link-up notification. A read started after an observed link-down
+        // belongs to the return, even during the previous departure's grace period.
+        var closedAt = Interlocked.Read(ref _observedDepartureAt);
+        var readAfterDeparture = queryRevision.HasValue && LocalLinkConnected == false &&
+            closedAt > Interlocked.Read(ref _lastSwitchAt) && reportAt >= closedAt;
+        if (!TransportAvailable || (queryRevision is null && LocalLinkConnected==false) || expected!=HostQueryRevision || (DepartureSignalActive && !readAfterDeparture))
         {
             _log.Write($"[{Name}] 연결 상태 변경 또는 출발 신호 뒤의 늦은 호스트 응답은 새 도착으로 처리하지 않음");
             return false;
@@ -326,9 +402,18 @@ internal sealed class HostDevice : IHostDevice
         {
             _log.Write($"[{Name}] 호스트 응답 반영 생략: 도착 처리 중 통로 또는 연결 상태가 바뀜");return false;
         }
-        var previous = Info;
-        Interlocked.Exchange(ref _onlineLinkRevision,revision);
-        Update(previous with { Online = true, HostCount = host.HostCount, CurrentHost = host.CurrentHost },!previous.Online);
+        DeviceInfo previous, updated;
+        lock (_linkGate)
+        {
+            if (!LocalReplyIsCurrent(revision)) return false;
+            if (_lastHostReport is { } newer && newer.Revision == revision && newer.At > reportAt) return false;
+            previous = Info;
+            updated = previous with { Online = true, HostCount = host.HostCount, CurrentHost = host.CurrentHost };
+            Interlocked.Exchange(ref _onlineLinkRevision,revision);
+            Volatile.Write(ref _info, updated);
+            Volatile.Write(ref _lastHostReport, new HostReport(host.CurrentHost, revision, reportAt));
+        }
+        if (previous != updated) Changed?.Invoke(this);
         if(!LocalReplyIsCurrent(revision))
         {
             _log.Write($"[{Name}] 호스트 응답 반영 생략: 최신 연결 상태와 조회 세대가 달라짐");return false;
@@ -339,6 +424,8 @@ internal sealed class HostDevice : IHostDevice
         // Written after Update and FeatureReady: either can start a follow write, which must not wait for this line.
         if(previousLink!=1)
             _log.Write($"[{Name} · {Info.Kind}] 이 PC 로컬 링크 올라옴: {_connection.ConnectionLabel} 채널 조회 응답으로 확인(직전 링크 {(previousLink==0?"끊김":"미확인")})");
+        if (!LocalReplyIsCurrent(revision)) return false;
+        SwitchEvidence?.Invoke(this);
         return LocalReplyIsCurrent(revision);
     }
 

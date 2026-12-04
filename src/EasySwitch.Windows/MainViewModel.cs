@@ -10,7 +10,7 @@ using EasySwitch.Windows.Service;
 
 namespace EasySwitch.Windows;
 
-public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
+public sealed partial class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
 {
     private readonly Dispatcher _dispatcher;
     private readonly SettingsStore _settings;
@@ -36,7 +36,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     private IReadOnlyList<DeviceInfo>? _previewDevices;
     private int _stopping;
     private readonly object _followGate = new();
-    private FollowIntent? _pendingFollow;
+    private volatile FollowIntent? _pendingFollow;
+    internal Func<long> FollowClock { private get; init; } = () => Environment.TickCount64;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _observedArrivals = new();
     // Log-only memory: when this app last finished writing setCurrentHost to a selected mouse. It never
     // gates a write; a mouse that comes back to this PC within the follow window is logged as a failed send.
@@ -131,8 +132,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     public string FollowStatus => FollowStoppedAfterDecline ? T("서비스 멈춤 · 따라가기 꺼짐", "Service stopped · Follow off")
         : FollowEnabled ? T("마우스 따라가기 켜짐", "Mouse follow on") : T("마우스 따라가기 꺼짐", "Mouse follow off");
     public string? FollowStatusHint => FollowStoppedAfterDecline
-        ? T("서비스가 멈춰 있어 키보드 따라가기가 꺼져 있습니다. 트레이 메뉴의 '로그인 전 실행 설치·업데이트'를 선택해 서비스를 시작해 주세요.",
-            "The service is stopped, so following the keyboard is off. Choose 'Install or update boot service' in the tray menu to start it.") : null;
+        ? T("키보드 따라가기를 다시 켜려면 Windows 서비스 관리에서 EasySwitch Device Service를 시작해 주세요.",
+            "To resume following the keyboard, start EasySwitch Device Service in Windows Services.") : null;
     public bool FollowIndicatorOn => FollowEnabled && !FollowStoppedAfterDecline;
     public bool SelectedKeyboardOnline => Devices.Any(d => d.Id == KeyboardId && d.Online);
     public bool SelectedMouseOnline => Devices.Any(d => d.Id == MouseId && d.Online);
@@ -232,7 +233,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _settings = settings;
         _log = log;
         _dispatcher = dispatcher;
-        _monitor = new DeviceMonitor(log,settings.StorageDirectory);
+        _monitor = new DeviceMonitor(log,settings.StorageDirectory)
+        {
+            PendingFollowChecks = device => _pendingFollow is { } intent && intent.MouseIds.Contains(device.Id) ? intent.Checks : null,
+            FinalFollowReady = (device, checks) => TryFollowReady(device, checks)
+        };
         _monitor.ExpectDevices(SelectedIds);
         _switches = new SwitchCoordinator(log.Write);
         _page=HasSelection?"홈":"기기";
@@ -251,16 +256,22 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         _monitor.Changed += () => { TryFollow();SignalLateWaits();if(_deferUiWork)ObserveConnections(_monitor.Snapshot());Dispatch(UpdateDevices); };
         // Arm the follow re-check only after the signal was handled; the follow write is never delayed.
         _monitor.HostChanged += (keyboard,target) => { OnHostChanged(keyboard,target); ArmFollowExpiry(); NoteLateDeparture(keyboard.Id); };
-        _monitor.PairingInvalidated += device => Dispatch(() =>
+        _monitor.SwitchEvidence += ObserveSwitchResult;
+        _monitor.PairingInvalidated += device =>
         {
-            _switches.Cancel(device.Id, "수신기 슬롯 등록이 변경됨");
-            var value = _settings.Value;
-            if(IsSelectedDevice(device.Id))
-                Save(value with {SelectedDeviceIds=SelectedIds.Where(id=>id!=device.Id).ToArray(),SelectedDeviceNames=value.SelectedDeviceNames.Where(d=>d.Id!=device.Id).ToArray()},"변경된 수신기 슬롯의 이전 선택 해제");
-            value=_settings.Value;
-            if (value.KeyboardId == device.Id) Save(value with { KeyboardId = null, KeyboardName = null }, "이전 키보드 등록 선택 해제");
-            if (_settings.Value.MouseId == device.Id) Save(_settings.Value with { MouseId = null, MouseName = null }, "이전 마우스 등록 선택 해제");
-        });
+            // Invalidate in-flight results before the UI dispatcher can deselect a replaced slot.
+            if (IsSelectedDevice(device.Id)) AdvanceSwitchGeneration();
+            Dispatch(() =>
+            {
+                _switches.Cancel(device.Id, "수신기 슬롯 등록이 변경됨");
+                var value = _settings.Value;
+                if(IsSelectedDevice(device.Id))
+                    Save(value with {SelectedDeviceIds=SelectedIds.Where(id=>id!=device.Id).ToArray(),SelectedDeviceNames=value.SelectedDeviceNames.Where(d=>d.Id!=device.Id).ToArray()},"변경된 수신기 슬롯의 이전 선택 해제");
+                value=_settings.Value;
+                if (value.KeyboardId == device.Id) Save(value with { KeyboardId = null, KeyboardName = null }, "이전 키보드 등록 선택 해제");
+                if (_settings.Value.MouseId == device.Id) Save(_settings.Value with { MouseId = null, MouseName = null }, "이전 마우스 등록 선택 해제");
+            });
+        };
         _monitor.Arrived += device =>
         {
             var seenBefore = !_observedArrivals.TryAdd(device.Id, true);
@@ -278,9 +289,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             // request that is waiting for exactly this keyboard: its arrival is what that request waits for.
             if (seenBefore && WaitingForLateManual(device.Id))
                 _log.Write($"[{device.Name}] 키보드 복귀: 수동 전환이 이 키보드의 연결을 기다리는 중이라 진행 중인 전환을 취소하지 않음");
-            else if (seenBefore)
+            else if (seenBefore || HasKeyboardDeparture(device.Id))
             {
-                Interlocked.Increment(ref _batchGeneration);
+                AdvanceSwitchGeneration();
                 ClearFollow("키보드의 이 PC 로컬 링크가 다시 감지됨",FollowCancel.Returned);
                 _switches.CancelAll("키보드의 이 PC 로컬 링크가 다시 감지됨");
             }
@@ -347,18 +358,6 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 Notify(nameof(FollowStatus));Notify(nameof(FollowStatusHint));Notify(nameof(FollowIndicatorOn));
             });
         };
-    }
-    internal async Task InstallBootServiceAsync()
-    {
-        if(_service is not null){await ServiceRegistration.EnsureInstalledAsync(_log,true);return;}
-        await ChangePowerAsync(true,"서비스 설치 준비",FollowCancel.Settings);
-        try
-        {
-            await _monitor.SuspendAndWaitAsync();
-            await ServiceRegistration.EnsureInstalledAsync(_log,true);
-            if(ServiceRegistration.Installed){AttachService(new ServiceClient(_log));_service!.Start();}
-        }
-        finally{if(_service is null)await ChangePowerAsync(false,"서비스 설치 미완료 후 복구",FollowCancel.Settings);}
     }
     internal void FlushServiceSettings(){try{_settings.FlushAsync().GetAwaiter().GetResult();_service?.FlushConfigurationAsync().GetAwaiter().GetResult();}catch(Exception error){_log.Write("로그아웃 전 서비스 설정 저장 확인: "+error.Message);}}
     private void ServiceSettingsSaved(AppSettings settings)
@@ -442,7 +441,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     internal async Task ChangePowerAsync(bool suspend,string reason,FollowCancel cancel=FollowCancel.Power)
     {
         var generation=Interlocked.Increment(ref _powerGeneration);_powerSuspended=suspend;
-        _followExpiryAllowed=false;_followExpiry.Stop();_monitor.Suspend();Interlocked.Increment(ref _batchGeneration);ClearFollow(reason,cancel);_switches.CancelAll(reason);
+        _followExpiryAllowed=false;_followExpiry.Stop();_monitor.Suspend();AdvanceSwitchGeneration();ClearFollow(reason,cancel);_switches.CancelAll(reason);
         await _powerGate.WaitAsync();
         try
         {
@@ -456,7 +455,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
     internal void BlockForSuspend(string reason)
     {
-        _powerSuspended=true;_monitor.Suspend();Interlocked.Increment(ref _batchGeneration);ClearFollow(reason,FollowCancel.Power);_switches.CancelAll(reason);
+        _powerSuspended=true;_monitor.Suspend();AdvanceSwitchGeneration();ClearFollow(reason,FollowCancel.Power);_switches.CancelAll(reason);
     }
 
     internal void UsePreviewDevices(IReadOnlyList<DeviceInfo> devices)
@@ -479,7 +478,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         var code=NewCodeRun(target,SwitchRequestSource.Code(reason));
         CodeEvent(code,"BEGIN");
         ClearFollow("사용자가 채널을 직접 요청함",FollowCancel.Manual);
-        var generation = Interlocked.Increment(ref _batchGeneration);
+        var generation = code.Generation = AdvanceSwitchGeneration();
         _switches.CancelAll("더 최근의 수동 전환 요청");
         // Online=false can mean only that one idle query timed out (measured 2026-10-23: the keyboard was
         // left out and only the mouse moved). A user's request goes to every selected device whose link is
@@ -501,9 +500,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         {
             var running=devices.Select(async d =>
             {
-                var outcome=await SwitchWithCodeAsync(d,target,reason,code,generation).ConfigureAwait(false);
-                if(generation==Volatile.Read(ref _batchGeneration))PostNotice(code,[DeviceResult.FromOutcome(d.Id,d.Name,d.Info.Kind,outcome)]);
-                return (Device:d,Outcome:outcome);
+                var attempt=await SwitchWithCodeAsync(d,target,reason,code,generation).ConfigureAwait(false);
+                PostSwitchOutcome(code,d,attempt);
+                return (Device:d,attempt.Outcome);
             }).ToArray();
             // The writes above are already issued; only now pick the absent devices to wait for and record the rest.
             if (devices.Length > 0) late = LateManualIds(devices);
@@ -553,20 +552,23 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 if(cancel is not null)
                 {
                     CodeEvent(code,"CAN_PREP",role);_log.Write($"[{name}] 채널 {target+1} 수동 전환 대기 취소: {cancel}. 이 요청의 채널은 나중에 보내지 않음");
-                    PostNotice(code,[SelectedRow(id,DeviceNoticeState.Unconfirmed)]);return null;
+                    PostNotice(code,[SelectedRow(id,DeviceNoticeState.Unconfirmed)]);
+                    if(wait.Departed)TrackLateMouse(code,id);
+                    return null;
                 }
                 var elapsed=code.Clock.ElapsedMilliseconds;
                 if(LateDevicePreparation.Expired(0,elapsed))
                 {
                     CodeEvent(code,"CAN_EXP",role);_log.Write($"[{name}] 채널 {target+1} 수동 전환 대기 만료: {LateDevicePreparation.WaitMilliseconds/1000}초 안에 연결되지 않음. 이 요청의 채널은 나중에 보내지 않음");
-                    PostNotice(code,[SelectedRow(id,DeviceNoticeState.Unconfirmed)]);return null;
+                    PostNotice(code,[SelectedRow(id,DeviceNoticeState.Unconfirmed)]);
+                    TrackLateMouse(code,id);return null;
                 }
                 if(_monitor.Find(id) is {} device && LateDevicePreparation.Ready(device.TransportAvailable,device.LocalLinkConnected,device.Restoring,device.Info.FeatureIndex,device.HostCount,device.Info.Online))
                 {
-                    var outcome=await SwitchWithCodeAsync(device,target,reason,code,generation).ConfigureAwait(false);
+                    var attempt=await SwitchWithCodeAsync(device,target,reason,code,generation).ConfigureAwait(false);
                     _log.Write($"[{device.Name}] 채널 {target+1} 수동 전환: 요청 {elapsed}ms 뒤 연결된 기기에 보냄");
-                    if(generation==Volatile.Read(ref _batchGeneration))PostNotice(code,[DeviceResult.FromOutcome(device.Id,device.Name,device.Info.Kind,outcome)]);
-                    return outcome;
+                    PostSwitchOutcome(code,device,attempt);
+                    return attempt.Outcome;
                 }
                 await Task.WhenAny(signal,Task.Delay((int)Math.Clamp(LateDevicePreparation.WaitMilliseconds-elapsed,1,100))).ConfigureAwait(false);
             }
@@ -607,15 +609,17 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         if (_manual.Matches(Volatile.Read(ref _batchGeneration),target))
         { CodeEvent(code,"SKIP_MAN");_log.Write("따라 전환 생략: 앱에서 같은 채널을 직접 전환하는 중"); return; }
         if(_keyboardFeedback.TryAccept(keyboard,target))KeyboardSwitchObserved?.Invoke(target);
-        Interlocked.Increment(ref _batchGeneration);
+        code.Generation = AdvanceSwitchGeneration();
         _switches.CancelAll("더 최근의 키보드 전환 신호");
         if (!settings.FollowEnabled) { CodeEvent(code,"SKIP_OFF");_log.Write("따라 전환 생략: 사용자가 자동 전환을 꺼 둠"); return; }
         var mouseIds=SelectedIds.Where(id=>KnowsRole(id,"마우스")).ToArray();
         if (mouseIds.Length==0) { CodeEvent(code,"SKIP_SEL");_log.Write("따라 전환 생략: 사용자가 마우스를 선택하지 않음"); return; }
         lock (_followGate)
         {
+            if(code.Generation!=Volatile.Read(ref _batchGeneration))return;
             if (_pendingFollow is not null) {CodeEvent(_pendingFollow.Code,"CAN_NEW");_log.Write("이전 대기 전환 취소: 더 최근의 키보드 전환 신호를 받음");}
-            _pendingFollow = new FollowIntent(mouseIds, target, Environment.TickCount64,code);
+            _pendingFollow = new FollowIntent(mouseIds, target, FollowClock(),code);
+            TrackKeyboardDeparture(code,keyboard.Id);
         }
         BeginNotice(code,[],keyboard.Id);
         Dispatch(() => LastRequest = $"키보드 전환 감지: 채널 {target + 1}");
@@ -624,33 +628,54 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         lock(_followGate)
         {
             waiting=_pendingFollow?.Code==code?_pendingFollow.MouseIds:[];
-            if(!started && waiting.Length>0){CodeEvent(code,"WAIT");_log.Write("마우스 복귀 대기: 이 PC에서 확인했던 마우스의 통로가 10초 안에 준비되면 최신 전환을 보냄");}
+            if(!started && waiting.Length>0){CodeEvent(code,"WAIT");_log.Write("마우스 복귀 대기: 1초 간격으로 최대 10회 연결을 재확인하고, 준비되면 최신 전환을 보냄");}
         }
         // Ready mice were written above. A waiting mouse is often only marked unconfirmed by one idle
-        // query timeout; ask it once now instead of waiting for its next regular poll (up to 3 s).
+        // query timeout. Ask it now; the ten scheduled rechecks are timed from the keyboard signal.
         foreach(var id in waiting)_monitor.RefreshNow(id,"따라 전환 대기");
     }
 
-    private bool TryFollow()
+    private bool TryFollow() => TryFollowReady(null, null);
+
+    private bool TryFollowReady(HostDevice? finalDevice, FollowCheckSchedule? finalChecks)
     {
         lock (_followGate)
         {
             if (_pendingFollow is not { } intent || Volatile.Read(ref _stopping) != 0) return false;
+            if (intent.Code.Generation != Volatile.Read(ref _batchGeneration)) return false;
             if (!_settings.Value.FollowEnabled || intent.MouseIds.Any(id=>!IsSelectedDevice(id)))
             {
                 ClearFollow("자동 전환 설정 또는 선택한 마우스가 바뀜",FollowCancel.Settings);
                 return false;
             }
-            if (FollowPreparation.Expired(intent.At,Environment.TickCount64))
+            var overdue = FollowClock() - intent.At - FollowPreparation.WaitMilliseconds;
+            // Only the last scheduled read on the same route may deliver a result past the deadline.
+            // Bound its response time as well, so a stalled read or sleep cannot revive an old target.
+            if (overdue > FollowCheckSchedule.FinalScanSlackMilliseconds &&
+                (overdue > FollowCheckSchedule.FinalScanSlackMilliseconds + FollowPreparation.CheckIntervalMilliseconds ||
+                 !intent.MouseIds.Any(id => _monitor.Find(id)?.IsFinishingFollow(intent.Checks) == true)))
             {
                 ClearFollow("마우스 준비 대기 10초 만료. 오래된 전환을 보내지 않음",FollowCancel.Expired);
                 return false;
             }
             var waiting=new List<string>();var ready=new List<HostDevice>();List<string>? notWaited=null;
+            List<DeviceResult>? departed = null;
             foreach(var id in intent.MouseIds)
             {
                 var mouse=_monitor.Find(id);
-                if(intent.Recoveries?.TryGetValue(id,out var recovery)==true)
+                var recovery = intent.Recoveries?.GetValueOrDefault(id);
+                if (mouse is not null && HasAnnouncedMouseDeparture(mouse, intent.Code) &&
+                    (recovery is null || (mouse.IdentityReady && mouse.Name == recovery.Name && mouse.Info.Kind == recovery.Kind)))
+                {
+                    (departed ??= []).Add(DeviceResult.FromOutcome(id, mouse.Name, "마우스", SwitchOutcome.LocalLinkClosed));
+                    continue;
+                }
+                if (overdue > 0 && (!ReferenceEquals(mouse, finalDevice) || finalChecks != intent.Checks))
+                {
+                    waiting.Add(id);
+                    continue;
+                }
+                if(recovery is not null)
                 {
                     if(mouse is null || ReferenceEquals(mouse,recovery.FailedDevice) || !mouse.IdentityReady || mouse.LocalLinkConnected!=true || !mouse.Info.Online){waiting.Add(id);continue;}
                     if(mouse.Name!=recovery.Name || mouse.Info.Kind!=recovery.Kind)
@@ -667,7 +692,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 ready.Add(mouse!);
             }
             _pendingFollow=waiting.Count==0?null:intent with {MouseIds=waiting.ToArray()};
-            if(ready.Count>0)ExecuteFollowAsync(ready.ToArray(),intent.Target,Volatile.Read(ref _batchGeneration),intent.Code,intent.At).LogFaults(_log,"따라 전환 처리");
+            if(ready.Count>0)ExecuteFollowAsync(ready.ToArray(),intent,intent.Code.Generation).LogFaults(_log,"따라 전환 처리");
+            if (departed is not null)
+            {
+                _log.Write($"채널 {intent.Target + 1} 따라 전환: {string.Join(", ", departed.Select(row => row.Name))}의 목적지 신호와 이 PC 링크 이탈 확인. 대기 중 전환 명령 생략");
+                PostNotice(intent.Code, departed, intent.Code.Generation);
+            }
             // Recorded after the ready mice's writes were started.
             foreach(var id in notWaited??[])
             {
@@ -678,29 +708,30 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
             return ready.Count>0;
         }
     }
-    private async Task ExecuteFollowAsync(HostDevice[] devices,int target,long generation,CodeRun code,long requestedAt)
+    private async Task ExecuteFollowAsync(HostDevice[] devices,FollowIntent intent,long generation)
     {
+        var code=intent.Code;
         PostNotice(code,devices.Select(d=>new DeviceResult(d.Name,null,d.Info.Kind,d.Id,DeviceNoticeState.Switching)).ToArray());
         await Task.WhenAll(devices.Select(async device=>
         {
-            var outcome=await SwitchWithCodeAsync(device,target,"키보드 Easy-Switch 신호",code,generation).ConfigureAwait(false);
-            if(device.TransportRecoveryRequired && outcome is not (SwitchOutcome.AlreadyCurrent or SwitchOutcome.TargetReported or SwitchOutcome.LocalLinkClosed) && QueueRecoveredFollow(device,target,generation,code,requestedAt))return;
-            if(generation==Volatile.Read(ref _batchGeneration) && Volatile.Read(ref _stopping)==0)
-                PostNotice(code,[DeviceResult.FromOutcome(device.Id,device.Name,device.Info.Kind,outcome)]);
+            var attempt=await SwitchWithCodeAsync(device,intent.Target,"키보드 Easy-Switch 신호",code,generation).ConfigureAwait(false);
+            if(device.TransportRecoveryRequired && attempt.Outcome is not (SwitchOutcome.AlreadyCurrent or SwitchOutcome.TargetReported or SwitchOutcome.LocalLinkClosed) && QueueRecoveredFollow(device,intent,generation))return;
+            PostSwitchOutcome(code,device,attempt);
         })).ConfigureAwait(false);
     }
-    private bool QueueRecoveredFollow(HostDevice device,int target,long generation,CodeRun code,long requestedAt)
+    private bool QueueRecoveredFollow(HostDevice device,FollowIntent intent,long generation)
     {
+        var code=intent.Code;
         lock(_followGate)
         {
-            if(generation!=Volatile.Read(ref _batchGeneration) || Volatile.Read(ref _stopping)!=0 || !_settings.Value.FollowEnabled || !IsSelectedDevice(device.Id) || FollowPreparation.Expired(requestedAt,Environment.TickCount64))
+            if(generation!=Volatile.Read(ref _batchGeneration) || Volatile.Read(ref _stopping)!=0 || !_settings.Value.FollowEnabled || !IsSelectedDevice(device.Id) || FollowPreparation.Expired(intent.At,FollowClock()))
             {CodeEvent(code,"CAN_IO",CodeRole(device.Id));_log.Write("출력 복구 전환 취소: 더 최신 요청·기기 선택/따라가기 변경·종료 또는 기존 10초 대기 한도에 해당함");return false;}
             var current=_pendingFollow;
             if(current is not null && current.Code!=code)return false;
             var cached=_settings.Value.SelectedDeviceNames.FirstOrDefault(d=>d.Id==device.Id);
             var identity=new FollowRecovery(device,device.Info.Kind=="기기"?cached?.Name??device.Name:device.Name,device.Info.Kind=="기기"?cached?.Kind??device.Info.Kind:device.Info.Kind);
             var recoveries=current?.Recoveries?.ToDictionary(p=>p.Key,p=>p.Value)??[];recoveries[device.Id]=identity;
-            _pendingFollow=new((current?.MouseIds??[]).Append(device.Id).Distinct().ToArray(),target,requestedAt,code,recoveries);
+            _pendingFollow=intent with { MouseIds=(current?.MouseIds??[]).Append(device.Id).Distinct().ToArray(), Recoveries=recoveries };
             CodeEvent(code,"WAIT_IO",CodeRole(device.Id));_log.Write("출력 통로 복구 대기: 기기 선택은 유지하며 새 통로에서 같은 기기의 로컬 응답을 확인한 뒤 최신 전환만 이어감");
             PostNotice(code,[new(device.Name,null,device.Info.Kind,device.Id,DeviceNoticeState.Switching)]);
         }
@@ -728,10 +759,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         return (name,kind);
     }
     private DeviceResult SelectedRow(string id,DeviceNoticeState state){var (name,kind)=RowIdentity(id);return new(name,null,kind,id,state);}
-    private void PostNotice(CodeRun code,IReadOnlyList<DeviceResult> rows)
+    private void PostNotice(CodeRun code,IReadOnlyList<DeviceResult> rows,long? onlyGeneration=null)
     {
         var notice=new SwitchNotice(T($"채널 {code.Target+1} 전환",$"Switch to channel {code.Target+1}"),rows,code.Id);
-        if(_deferUiWork)NoticeRequested?.Invoke(notice);else Dispatch(()=>NoticeRequested?.Invoke(notice));
+        void Publish()
+        {
+            if (onlyGeneration is null || CurrentResultGeneration(onlyGeneration.Value))
+                NoticeRequested?.Invoke(notice);
+        }
+        if(_deferUiWork)Publish();else Dispatch(Publish);
     }
     private DeviceResult NoticeRow(string id,DeviceNoticeState state)
     {
@@ -751,11 +787,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     {
         lock (_followGate)
         {
-            if (_pendingFollow is null) return;
-            var expired=cancel==FollowCancel.Expired;
-            CodeEvent(_pendingFollow.Code,CancelCode(cancel));
-            PostNotice(_pendingFollow.Code,_pendingFollow.MouseIds.Select(id=>NoticeRow(id,expired?DeviceNoticeState.WaitExpired:DeviceNoticeState.Cancelled)).ToArray());
+            if (_pendingFollow is not { } intent) return;
             _pendingFollow = null;
+            var expired=cancel==FollowCancel.Expired;
+            CodeEvent(intent.Code,CancelCode(cancel));
+            PostNotice(intent.Code,intent.MouseIds.Select(id=>NoticeRow(id,expired?DeviceNoticeState.WaitExpired:DeviceNoticeState.Cancelled)).ToArray());
+            if(expired)foreach(var id in intent.MouseIds)TrackLateMouse(intent.Code,id);
             _log.Write($"대기 중인 따라 전환 취소: {reason}");
         }
     }
@@ -786,11 +823,19 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         var ids=SelectedIds.Where(x=>role=="기기" || KnowsRole(x,role)).ToArray();
         return (role=="키보드"?"K":role=="마우스"?"M":"D")+(Math.Max(0,Array.IndexOf(ids,id))+1);
     }
-    private Task<SwitchOutcome> SwitchWithCodeAsync(HostDevice device,int target,string reason,CodeRun code,long generation)
+    private async Task<SwitchAttempt> SwitchWithCodeAsync(HostDevice device,int target,string reason,CodeRun code,long generation)
     {
         var role=CodeRole(device.Id);
-        return _switches.SwitchAsync(device,target,reason,p=>
+        var link = device.ConnectionGeneration;
+        long writeStarted = 0, lastWrite = 0;
+        var outcome = await _switches.SwitchAsync(device,target,reason,p=>
         {
+            if(p.Step==SwitchStep.WriteStarted)writeStarted=System.Diagnostics.Stopwatch.GetTimestamp();
+            if(p.Step==SwitchStep.Written)lastWrite=writeStarted;
+            if(p.Step==SwitchStep.Written && code.Source!="F" && KnowsRole(device.Id,"키보드"))
+            {
+                if(SelectedIds.Any(id=>KnowsRole(id,"마우스")))TrackKeyboardDeparture(code,device.Id);
+            }
             if(p.Step==SwitchStep.Written && KnowsRole(device.Id,"마우스"))_sentMice[device.Id]=new(System.Diagnostics.Stopwatch.GetTimestamp(),target,device.Name,reason);
             _log.WriteCode(SwitchCode.Format(code.Id,code.Source,target,role,code.Clock.ElapsedMilliseconds,p));
             if(generation==Volatile.Read(ref _batchGeneration) && Volatile.Read(ref _stopping)==0 && DeviceResult.FromProgress(device.Id,device.Name,device.Info.Kind,p) is {} row)
@@ -803,7 +848,8 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
                 }
                 if(_deferUiWork)_=Task.Run(Publish);else if(!_dispatcher.HasShutdownStarted)_dispatcher.BeginInvoke(Publish);
             }
-        });
+        }).ConfigureAwait(false);
+        return new(outcome,link,lastWrite);
     }
 
     private bool IsCurrent(int channel)
@@ -853,7 +899,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
         try
         {
             StoreSettings(settings);
-            Interlocked.Increment(ref _batchGeneration);
+            AdvanceSwitchGeneration();
             ClearFollow(reason,FollowCancel.Settings);
             _switches.CancelAll(reason);
             SignalLateWaits();
@@ -981,9 +1027,14 @@ public sealed class MainViewModel : INotifyPropertyChanged, IAsyncDisposable
     }
 
     private sealed record FollowRecovery(HostDevice FailedDevice,string Name,string Kind);
-    private sealed record FollowIntent(string[] MouseIds, int Target, long At,CodeRun Code,IReadOnlyDictionary<string,FollowRecovery>? Recoveries=null);
+    private sealed record FollowIntent(string[] MouseIds, int Target, long At,CodeRun Code,IReadOnlyDictionary<string,FollowRecovery>? Recoveries=null)
+    {
+        public FollowCheckSchedule Checks { get; } = new(At);
+    }
     private sealed record CodeRun(int Id,string Source,int Target)
     {
+        public long StartedAt { get; }=System.Diagnostics.Stopwatch.GetTimestamp();
+        public long Generation { get; set; }
         public System.Diagnostics.Stopwatch Clock { get; }=System.Diagnostics.Stopwatch.StartNew();
     }
 }

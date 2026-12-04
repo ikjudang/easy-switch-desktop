@@ -24,7 +24,7 @@ internal static class BootServicePolicy
     internal static BootServiceDecision Decide(bool force,bool optedOut,string? declinedVersion,ServiceInstallation? installed,BootServiceState state,
         string currentSid,Version current,string currentLabel,bool sourceRun,bool waited)
     {
-        if(!force && optedOut)return new(BootServiceAction.Skip,"로그인 전 실행: 사용자가 서비스를 제거해 자동 설치를 요청하지 않음. 트레이의 '로그인 전 실행 설치·업데이트'로 다시 설치할 수 있음");
+        if(!force && optedOut)return new(BootServiceAction.Skip,"로그인 전 실행: 사용자가 서비스를 제거해 자동 설치를 요청하지 않음");
         if(Version.TryParse(installed?.Version,out var installedVersion) && installedVersion>current)
             return new(BootServiceAction.Skip,$"로그인 전 실행: 더 최신 서비스 {installed!.Version}가 설치되어 있어 설치를 요청하지 않음");
         var sameVersion=state.Registered && installed?.Version==currentLabel;
@@ -39,7 +39,7 @@ internal static class BootServicePolicy
         if(installed is not null && installed.OwnerSid!=currentSid)return new(BootServiceAction.Skip,"로그인 전 실행: 다른 Windows 계정이 관리하는 서비스 설정을 유지함");
         if(sourceRun)return new(BootServiceAction.Skip,"소스 실행: 서비스 설치를 생략함");
         if(!force && declinedVersion==currentLabel)
-            return new(BootServiceAction.Skip,$"로그인 전 실행: 사용자가 {currentLabel} 서비스 승인 요청을 취소해 자동으로 다시 묻지 않음. 서비스가 실행 중이 아니면 키보드 따라 전환도 멈춰 있음. 트레이의 '로그인 전 실행 설치·업데이트'로 다시 요청할 수 있음",
+            return new(BootServiceAction.Skip,$"로그인 전 실행: 사용자가 {currentLabel} 서비스 승인 요청을 취소해 자동으로 다시 묻지 않음. 등록된 서비스가 멈춰 있으면 키보드 따라 전환도 멈춰 있음",
                 DeclinedWhileStopped:state.Registered && state.Status!=ServiceControllerStatus.Running);
         // A stopped service of this version is the only follower this PC has: without it nothing follows the
         // keyboard, so the app asks to start it again rather than staying silent.
