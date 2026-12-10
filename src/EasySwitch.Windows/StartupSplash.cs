@@ -26,9 +26,15 @@ internal sealed record SplashPalette(Brush Point, Brush Inset, Brush Bg, Brush B
 internal sealed class StartupSplash : Window
 {
     private const double GaugeWidth = 374;
-    private const double FillDurationMilliseconds = 500;
+    // Fastest the bar may move (full width in this time), so a late first frame or a stage that
+    // ends early never turns into a jump.
+    private const double FastestFullMilliseconds = 300;
     private readonly Border _fill;
-    private TaskCompletionSource? _filled;
+    private readonly TaskCompletionSource _full = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private double _target;
+    private double _stageMilliseconds;
+    private long _stageStart;
+    private bool _rendered;
     internal FrameworkElement Artwork { get; }
     public StartupSplash(SplashPalette? palette = null)
     {
@@ -66,31 +72,49 @@ internal sealed class StartupSplash : Window
             Child = panel
         };
         Content=Artwork;
-        Closed += (_, _) => _filled?.TrySetResult();
+        Closed += (_, _) => _full.TrySetResult();
+        // Start moving on the first drawn frame so the fill does not open with a catch-up jump.
+        ContentRendered += (_, _) => { _rendered = true; MoveToTarget(); };
     }
 
     internal void SetProgress(double value) => _fill.Width = GaugeWidth * Math.Clamp(value, 0, 1);
 
-    // One constant-speed fill from empty to full; completion waits for it instead of jumping or pausing.
-    internal void StartProgress()
+    // A start-up stage has begun: fill linearly up to its end while it runs, over its expected
+    // (measured) duration. If the stage overruns, the bar waits at the stage end; when it ends
+    // early, the next stage continues from wherever the bar is. The bar never jumps.
+    internal void BeginStage(double end, double expectedMilliseconds)
     {
-        if (_filled is not null) return;
-        var filled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _filled = filled;
-        var animation = FillAnimation(0, GaugeWidth);
-        animation.Completed += (_, _) => filled.TrySetResult();
-        _fill.BeginAnimation(WidthProperty, animation);
+        end = Math.Clamp(end, 0, 1);
+        if (end <= _target) return;
+        _target = end;
+        _stageMilliseconds = Math.Max(0, expectedMilliseconds);
+        _stageStart = Environment.TickCount64;
+        MoveToTarget();
     }
 
     internal async Task CompleteProgressAsync()
     {
-        if (_filled is null) StartProgress();
-        await _filled!.Task;
+        // Everything is ready: finish the remaining part at the fastest linear speed.
+        _target = 1;
+        _stageMilliseconds = 0;
+        _stageStart = Environment.TickCount64;
+        MoveToTarget();
+        await _full.Task;
         await Dispatcher.Yield(DispatcherPriority.Background);
     }
 
-    private static DoubleAnimation FillAnimation(double from, double to) =>
-        new(from, to, TimeSpan.FromMilliseconds((to - from) / GaugeWidth * FillDurationMilliseconds));
+    private void MoveToTarget()
+    {
+        if (!_rendered) return;
+        var from = _fill.Width;
+        var to = GaugeWidth * _target;
+        var distance = Math.Max(0, to - from);
+        var remaining = _stageMilliseconds - (Environment.TickCount64 - _stageStart);
+        var fastest = distance / GaugeWidth * FastestFullMilliseconds;
+        var animation = new DoubleAnimation(from, to, TimeSpan.FromMilliseconds(Math.Max(fastest, remaining)));
+        if (_target >= 1) animation.Completed += (_, _) => _full.TrySetResult();
+        _fill.BeginAnimation(WidthProperty, animation);
+    }
 }
 
 // Runs the splash on its own UI thread: the main thread builds the window and services in
@@ -117,8 +141,6 @@ internal sealed class SplashHost
                     try { splash.Close(); } catch (Exception) { }
                 };
                 splash.Show();
-                // Start the clock on the first drawn frame so the fill does not open with a catch-up jump.
-                splash.ContentRendered += (_, _) => splash.StartProgress();
             }
             catch (Exception error)
             {
@@ -132,6 +154,10 @@ internal sealed class SplashHost
         thread.Start();
         return new SplashHost(created.Task.GetAwaiter().GetResult());
     }
+
+    // Fire-and-forget: the main thread reports that a stage has begun and moves on.
+    internal void BeginStage(double end, double expectedMilliseconds) =>
+        _splash.Dispatcher.BeginInvoke(() => _splash.BeginStage(end, expectedMilliseconds));
 
     internal Task CompleteProgressAsync() =>
         _splash.Dispatcher.InvokeAsync(_splash.CompleteProgressAsync).Task.Unwrap();

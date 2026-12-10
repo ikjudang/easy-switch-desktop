@@ -84,6 +84,25 @@ public sealed class ToastSettingsTests : IDisposable
         vm.ToastEnabled=false;
     });
 
+    [Fact]
+    public Task ToastsStackUpToThreeAndLeaveOldestFirst()=>Sta(async()=>
+    {
+        var store=new SettingsStore(_directory);using var log=new AppLog(Path.Combine(_directory,"logs"));
+        await using var vm=new MainViewModel(store,log,Dispatcher.CurrentDispatcher);
+        await using var presenter=new NoticePresenter(vm);
+        SwitchNotice Notice(int run)=>new("채널 2 전환",[new("MX Mechanical",null,"키보드","k",DeviceNoticeState.SignalObserved)],run);
+        async Task<int[]> Stack(){presenter.FlushForFixture();return (await presenter.ProbeAsync()).Stack;}
+        presenter.Show(Notice(1));Assert.Equal(new[]{1},await Stack());
+        await Task.Delay(700);
+        presenter.Show(Notice(2));presenter.Show(Notice(3));Assert.Equal(new[]{1,2,3},await Stack());
+        presenter.Show(Notice(4));Assert.Equal(new[]{2,3,4},await Stack());
+        // Run 2 is refreshed after 3 and 4, so its time ends last, yet it still leaves before them.
+        await Task.Delay(500);presenter.Show(Notice(2) with{Devices=[new("MX Mechanical",true,"키보드","k",DeviceNoticeState.Confirmed)]});
+        await Task.Delay(1700);Assert.Equal(new[]{2,3,4},await Stack());
+        await Task.Delay(600);Assert.Empty(await Stack());
+        vm.ToastEnabled=false;
+    });
+
     private static Task Sta(Func<Task> action)
     {
         var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -9,6 +9,8 @@ namespace EasySwitch.Windows.Notices;
 internal sealed class NoticeBubble : FrameworkElement
 {
     internal const double DisplayScale=1.5;
+    // Transparent space around the body for the drop shadow, in device-independent pixels.
+    internal const double ShadowMargin=8*DisplayScale;
     private const double PaddingSize=12,DeviceNameWidth=100;
     private readonly Typeface _font=new(new FontFamily("pack://application:,,,/EasySwitch;component/Assets/Fonts/#Pretendard"),FontStyles.Normal,FontWeights.Normal,FontStretches.Normal);
     private readonly Dictionary<string,FormattedText> _text=[];

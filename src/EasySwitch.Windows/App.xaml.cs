@@ -189,6 +189,10 @@ public partial class App : Application
         var logTask=Task.Run(()=>new AppLog(startupDirectory is null?null:Path.Combine(startupDirectory,"fixtures","logs")));
         var skipSplash=startupDirectory is not null && e.Args.Contains("--skip-splash-smoke");
         var splash=skipSplash?null:SplashHost.Show();
+        // Each start-up stage fills its share of the gauge linearly while it runs. Shares and expected
+        // times come from measured start-ups (logged as "시작 단계 시각"): local files ~30ms,
+        // device monitor ~15% (~50ms), main window ~55% (~160ms), floating and tray ~25% (~90ms).
+        splash?.BeginStage(.05,30);
         try
         {
             await Dispatcher.Yield(DispatcherPriority.Background);
@@ -197,6 +201,7 @@ public partial class App : Application
             _english=settings.Value.Language=="en";
             await Dispatcher.Yield(DispatcherPriority.Background);
             _log = await logTask;startup.Mark("LOCAL");
+            splash?.BeginStage(.20,50);
             CrashRecorder.Attach(_log);
             if (settings.LoadError is { } settingsError) _log.Write($"이전 설정을 읽지 못해 {(settings.RestoredFromBackup?"백업 설정으로 시작함":"기본값 사용")}: {settingsError}");
             try { if(settings.Value.ExportEnabled && settings.Value.ExportDirectory is { } exportDirectory)await Task.Run(()=>_log.SetExportDirectory(exportDirectory)); }
@@ -220,11 +225,11 @@ public partial class App : Application
                 await ServiceRegistration.EnsureInstalledAsync(_log);
                 if(ServiceRegistration.Installed)_viewModel.AttachService(new ServiceClient(_log));
             }
-            _viewModel.Start();startup.Mark("MONITOR");
+            _viewModel.Start();startup.Mark("MONITOR");splash?.BeginStage(.75,160);
             await Dispatcher.Yield(DispatcherPriority.Background);
             var trayStart=e.Args.Contains("--tray");
             if(!trayStart)EnsureMainWindow();
-            startup.Mark("WINDOW");
+            startup.Mark("WINDOW");splash?.BeginStage(1,90);
             await Dispatcher.Yield(DispatcherPriority.Background);
 #if EASYSWITCH_FLOATING
             if(!(startupDirectory is not null && e.Args.Contains("--skip-floating-smoke") && !_viewModel.FloatingEnabled))
@@ -242,6 +247,7 @@ public partial class App : Application
             if (!trayStart){_window!.ShowActivated=startupDirectory is null;_window.Show();}
             await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ContextIdle);
             startup.Mark("READY");
+            _log?.Write($"시작 단계 시각(ms): {startup.Summary()}");
             if(_exitAfterStartup)RequestExit();
             if(startupDirectory is not null)
             {

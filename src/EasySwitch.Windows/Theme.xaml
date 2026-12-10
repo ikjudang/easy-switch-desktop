@@ -179,11 +179,10 @@
             <Setter Property="Height" Value="40"/><Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Foreground" Value="{StaticResource Text}"/>
             <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
-                <Border x:Name="Row" Background="Transparent" Padding="16,0" CornerRadius="12,12,0,0">
+                <Border x:Name="Row" Background="Transparent" Padding="11,0" CornerRadius="7">
                     <TextBlock Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}" FontWeight="{TemplateBinding FontWeight}" FontSize="13" VerticalAlignment="Center"/>
                 </Border>
                 <ControlTemplate.Triggers>
-                    <Trigger Property="Tag" Value="en"><Setter TargetName="Row" Property="CornerRadius" Value="0,0,12,12"/></Trigger>
                     <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Row" Property="Background" Value="#12EEF1F5"/></Trigger>
                     <Trigger Property="IsSelected" Value="True"><Setter Property="Foreground" Value="{StaticResource PointAccent}"/><Setter Property="FontWeight" Value="Bold"/></Trigger>
                 </ControlTemplate.Triggers>
@@ -203,7 +202,7 @@
                     </ControlTemplate></ToggleButton.Template>
                 </ToggleButton>
                 <Popup x:Name="PART_Popup" AllowsTransparency="True" Focusable="False" IsOpen="{TemplateBinding IsDropDownOpen}" PlacementTarget="{Binding RelativeSource={RelativeSource TemplatedParent}}">
-                    <Grid Margin="8"><Border x:Name="LanguageMenu" Background="{StaticResource Card}" CornerRadius="12" Width="{Binding ActualWidth,RelativeSource={RelativeSource TemplatedParent}}">
+                    <Grid Margin="8"><Border x:Name="LanguageMenu" Background="{StaticResource Card}" CornerRadius="12" Padding="5" Width="{Binding ActualWidth,RelativeSource={RelativeSource TemplatedParent}}">
                         <Border.Effect><DropShadowEffect BlurRadius="8" ShadowDepth="2" Opacity="0.35"/></Border.Effect><ItemsPresenter/>
                     </Border><Border BorderBrush="{StaticResource BorderStrong}" BorderThickness="1" CornerRadius="12" IsHitTestVisible="False"/></Grid>
                 </Popup>
