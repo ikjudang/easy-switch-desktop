@@ -16,8 +16,12 @@ internal sealed class CircleMarker:FrameworkElement
     }
 }
 
-internal sealed class AppIcon(string kind) : FrameworkElement
+internal sealed class AppIcon : FrameworkElement
 {
+    // Parameterless form lets templates (e.g. the language picker) use the same vector icons.
+    public AppIcon(){}
+    public AppIcon(string kind)=>Kind=kind;
+    public string Kind {get;set;}="";
     public static readonly DependencyProperty TintProperty=DependencyProperty.Register(nameof(Tint),typeof(Brush),typeof(AppIcon),new FrameworkPropertyMetadata(Brushes.Gray,FrameworkPropertyMetadataOptions.AffectsRender));
     public Brush Tint { get=>(Brush)GetValue(TintProperty);set=>SetValue(TintProperty,value); }
     protected override void OnRender(DrawingContext dc)
@@ -25,7 +29,7 @@ internal sealed class AppIcon(string kind) : FrameworkElement
         dc.PushTransform(new ScaleTransform(ActualWidth/24,ActualHeight/24));
         var pen = new Pen(Tint,2) { StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round,LineJoin=PenLineJoin.Round };
         void Path(string data, bool fill=false) => dc.DrawGeometry(fill?Tint:null,fill?null:pen,Geometry.Parse(data));
-        switch (kind)
+        switch (Kind)
         {
             case "home": Path("M12 3L21 11H18.5V20H5.5V11H3Z",true); break;
             case "devices": Path("M4 7H20M4 12H20M4 17H20"); break;

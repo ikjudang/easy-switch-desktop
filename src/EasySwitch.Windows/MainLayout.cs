@@ -352,7 +352,7 @@ public partial class MainWindow
         cards.Children.Add(SettingsRow(T("키보드 따라 마우스 전환","Follow keyboard with mouse"),"follow",toggle:nameof(MainViewModel.FollowEnabled)));
         cards.Children.Add(SettingsRow(T("연결 대기 기기 포함 전환","Wait for connecting devices"),"follow",toggle:nameof(MainViewModel.LateDeviceSwitchEnabled)));
         var logDetail=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0)};
-        var logCount=Text("",11,"TextMuted");logCount.FontFamily=(FontFamily)FindResource("SpaceMono");logCount.SetBinding(TextBlock.TextProperty,new Binding(nameof(MainViewModel.LogSummary)));logDetail.Children.Add(logCount);var logArrow=Icon(_vm!.IsLog?"chevron-left":"chevron-right",12,_vm.IsLog?"PointTintText":"Text2");logArrow.Margin=new Thickness(10,0,0,0);logDetail.Children.Add(logArrow);
+        var logCount=Text("",11,"TextMuted");logCount.FontFamily=(FontFamily)FindResource("SpaceMono");logCount.SetBinding(TextBlock.TextProperty,new Binding(nameof(MainViewModel.LogSummary)));logDetail.Children.Add(logCount);var logArrow=Icon(_vm!.IsLog?"chevron-left":"chevron-right",16,_vm.IsLog?"PointTintText":"Text2");logArrow.Margin=new Thickness(10,0,0,0);logDetail.Children.Add(logArrow);
         var logRow=SettingsRow(T("연결 로그","Connection log"),"clock",()=>_vm.ToggleLogCommand.Execute(null),detail:logDetail,selected:_vm.IsLog);logRow.Tag="ConnectionLogCard";if(_vm.IsLog){logRow.Background=B("PointTintBg");logRow.BorderBrush=B("Point");}cards.Children.Add(logRow);
         FrameworkElement? exportArrow=null;
         var export=SettingsRow(T("로그 자동 저장","Save logs automatically"),"folder",()=>{_exportExpanded=!_exportExpanded;ExpandSection(_exportSection!,exportArrow!,_exportExpanded);},nameof(MainViewModel.LogFolderEnabled),expanded:_exportExpanded,expansionArrow:arrow=>exportArrow=arrow);
@@ -376,8 +376,8 @@ public partial class MainWindow
         // SelectionBoxItem uses the implicit TextBlock style. Measure that same display
         // style so the fixed English width also leaves the arrow and its gap unclipped.
         var englishLabel=new TextBlock{Style=(Style)FindResource(typeof(TextBlock)),Text="English",FontWeight=FontWeights.SemiBold};englishLabel.Measure(new(double.PositiveInfinity,double.PositiveInfinity));
-        var languageArrow=new TextBlock{Text="\uE70D",FontFamily=(FontFamily)FindResource("Glyphs"),FontSize=10,FontWeight=FontWeights.SemiBold};languageArrow.Measure(new(double.PositiveInfinity,double.PositiveInfinity));
-        language.Width=Math.Ceiling(englishLabel.DesiredSize.Width+languageArrow.DesiredSize.Width+24+9+2);
+        // Arrow: 16px chevron (same as accordion arrows) + 8px gap, see LanguagePickerStyle.
+        language.Width=Math.Ceiling(englishLabel.DesiredSize.Width+16+24+8+2);
         language.Items.Add(new ComboBoxItem{Content="한국어",Tag="ko"});language.Items.Add(new ComboBoxItem{Content="English",Tag="en"});language.SelectedIndex=_vm.English?1:0;
         language.SelectionChanged+=(_,_)=>{if(language.SelectedItem is ComboBoxItem item){language.IsDropDownOpen=false;_vm.SetLanguage((string)item.Tag);}};
         var languageRow=SettingsRow(T("언어 / Language","Language / 언어"),"globe",detail:language);languageRow.Margin=new Thickness(0);cards.Children.Add(languageRow);
