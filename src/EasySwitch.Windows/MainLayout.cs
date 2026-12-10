@@ -376,8 +376,8 @@ public partial class MainWindow
         // SelectionBoxItem uses the implicit TextBlock style. Measure that same display
         // style so the fixed English width also leaves the arrow and its gap unclipped.
         var englishLabel=new TextBlock{Style=(Style)FindResource(typeof(TextBlock)),Text="English",FontWeight=FontWeights.SemiBold};englishLabel.Measure(new(double.PositiveInfinity,double.PositiveInfinity));
-        // Arrow: 16px chevron (same as accordion arrows) + 8px gap, see LanguagePickerStyle.
-        language.Width=Math.Ceiling(englishLabel.DesiredSize.Width+16+24+8+2);
+        // Arrow: 12px chevron + 8px gap, see LanguagePickerStyle.
+        language.Width=Math.Ceiling(englishLabel.DesiredSize.Width+12+24+8+2);
         language.Items.Add(new ComboBoxItem{Content="한국어",Tag="ko"});language.Items.Add(new ComboBoxItem{Content="English",Tag="en"});language.SelectedIndex=_vm.English?1:0;
         language.SelectionChanged+=(_,_)=>{if(language.SelectedItem is ComboBoxItem item){language.IsDropDownOpen=false;_vm.SetLanguage((string)item.Tag);}};
         var languageRow=SettingsRow(T("언어 / Language","Language / 언어"),"globe",detail:language);languageRow.Margin=new Thickness(0);cards.Children.Add(languageRow);

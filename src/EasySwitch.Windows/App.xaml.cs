@@ -188,12 +188,7 @@ public partial class App : Application
         var settingsTask=Task.Run(()=>new SettingsStore(startupDirectory is null?null:Path.Combine(startupDirectory,"fixtures")));
         var logTask=Task.Run(()=>new AppLog(startupDirectory is null?null:Path.Combine(startupDirectory,"fixtures","logs")));
         var skipSplash=startupDirectory is not null && e.Args.Contains("--skip-splash-smoke");
-        var splash=skipSplash?null:new StartupSplash();
-        if(splash is not null)
-        {
-            splash.Show();
-            splash.StartProgress();
-        }
+        var splash=skipSplash?null:SplashHost.Show();
         try
         {
             await Dispatcher.Yield(DispatcherPriority.Background);
@@ -271,7 +266,7 @@ public partial class App : Application
                 "Easy Switch", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
-        finally { splash?.Close(); if(_window is null && ReferenceEquals(MainWindow,splash))MainWindow=null; }
+        finally { splash?.Close(); if(_window is null)MainWindow=null; }
     }
 
     private void CreateTray()
